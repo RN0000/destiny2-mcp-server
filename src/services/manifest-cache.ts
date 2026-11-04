@@ -11,6 +11,30 @@ const __dirname = dirname(__filename);
 const CACHE_DIR = join(homedir(), '.destiny2-mcp', 'cache');
 const MANIFEST_VERSION_FILE = join(CACHE_DIR, 'manifest-version.json');
 const ITEMS_CACHE_FILE = join(CACHE_DIR, 'items.json');
+const DEFINITIONS_CACHE_FILE = join(CACHE_DIR, 'definitions.json');
+
+/**
+ * Bump when the shape of cached data changes so existing caches are re-downloaded.
+ * v2: socket layouts, buckets, plug categories, stat/bucket/socket-category names
+ * v3: objective descriptions + value styles (kill trackers, crafted level, catalysts),
+ *     vendor names / subtitles / display categories
+ * v4: preview vendor links (vendor entries that open a sub-screen, e.g. Zavala > Weekly rewards)
+ */
+const CACHE_SCHEMA_VERSION = 4;
+
+/** Vendor name and its display category names (indexed by displayCategoryIndex) */
+export interface CachedVendor {
+  name: string;
+  subtitle: string;
+  categories: string[];
+}
+
+/** Objective label and how to display its value (DestinyUnlockValueUIStyle) */
+export interface CachedObjective {
+  description: string;
+  inProgressValueStyle: number;
+  completedValueStyle: number;
+}
 
 interface ItemDefinition {
   hash: number;
@@ -24,11 +48,38 @@ interface ItemDefinition {
   seasonHash?: number;
   iconWatermark?: string;
   collectibleHash?: number;
+  /** e.g. "Hand Cannon", "Trait", "Enhanced Trait" */
+  itemTypeDisplayName?: string;
+  /** Inventory bucket the item belongs in (Kinetic Weapons, Helmet, ...) */
+  bucketTypeHash?: number;
+  /** 0 Titan, 1 Hunter, 2 Warlock, 3 Unknown/any */
+  classType?: number;
+  isAdept?: boolean;
+  /** For plugs (perks, mods, shaders...) e.g. "frames", "barrels", "shader" */
+  plugCategoryIdentifier?: string;
+  /** Weapons/armor only: [socketCategoryHash, socketIndexes] pairs */
+  socketCategories?: Array<[number, number[]]>;
+  /** Vendor sub-screen this entry opens when sold/previewed by a vendor */
+  previewVendorHash?: number;
 }
+
+/** Item definition fields exposed to other modules */
+export type CachedItemDefinition = ItemDefinition;
 
 interface ManifestVersion {
   version: string;
   downloadedAt: string;
+  schemaVersion?: number;
+}
+
+interface DefinitionNames {
+  socketCategories: Record<string, string>;
+  stats: Record<string, string>;
+  buckets: Record<string, string>;
+  /** objectiveHash -> [progressDescription, inProgressValueStyle, completedValueStyle] */
+  objectives?: Record<string, [string, number, number]>;
+  /** vendorHash -> [name, subtitle, displayCategoryNames] */
+  vendors?: Record<string, [string, string, string[]]>;
 }
 
 interface ItemSearchResult {
@@ -127,6 +178,11 @@ export class ManifestCache {
   private itemsByName: Map<string, ItemDefinition[]> = new Map();
   private seasons: Map<number, { name: string; number?: number }> = new Map();
   private collectibles: Map<number, string> = new Map();
+  private socketCategoryNames: Map<number, string> = new Map();
+  private statNames: Map<number, string> = new Map();
+  private bucketNames: Map<number, string> = new Map();
+  private objectives: Map<number, CachedObjective> = new Map();
+  private vendors: Map<number, CachedVendor> = new Map();
   private initialized = false;
   private apiKey: string;
   private options: Required<ManifestCacheOptions>;
@@ -206,6 +262,11 @@ export class ManifestCache {
             DestinyInventoryItemDefinition: string;
             DestinySeasonDefinition: string;
             DestinyCollectibleDefinition: string;
+            DestinySocketCategoryDefinition: string;
+            DestinyStatDefinition: string;
+            DestinyInventoryBucketDefinition: string;
+            DestinyObjectiveDefinition: string;
+            DestinyVendorDefinition: string;
           };
         };
       };
@@ -214,10 +275,24 @@ export class ManifestCache {
 
     // Download items, seasons, and collectibles in parallel
     console.error('[ManifestCache] Fetching definitions...');
-    const [itemsResponse, seasonsResponse, collectiblesResponse] = await Promise.all([
+    const [
+      itemsResponse,
+      seasonsResponse,
+      collectiblesResponse,
+      socketCategoriesResponse,
+      statsResponse,
+      bucketsResponse,
+      objectivesResponse,
+      vendorsResponse,
+    ] = await Promise.all([
       fetch(`https://www.bungie.net${paths.DestinyInventoryItemDefinition}`),
       fetch(`https://www.bungie.net${paths.DestinySeasonDefinition}`),
       fetch(`https://www.bungie.net${paths.DestinyCollectibleDefinition}`),
+      fetch(`https://www.bungie.net${paths.DestinySocketCategoryDefinition}`),
+      fetch(`https://www.bungie.net${paths.DestinyStatDefinition}`),
+      fetch(`https://www.bungie.net${paths.DestinyInventoryBucketDefinition}`),
+      fetch(`https://www.bungie.net${paths.DestinyObjectiveDefinition}`),
+      fetch(`https://www.bungie.net${paths.DestinyVendorDefinition}`),
     ]);
 
     const itemsData = (await itemsResponse.json()) as Record<
@@ -227,12 +302,75 @@ export class ManifestCache {
         displayProperties: { name: string; description: string; icon?: string };
         itemType: number;
         itemSubType: number;
-        inventory?: { tierType: number; tierTypeName?: string };
+        inventory?: { tierType: number; tierTypeName?: string; bucketTypeHash?: number };
         seasonHash?: number;
         iconWatermark?: string;
         collectibleHash?: number;
+        itemTypeDisplayName?: string;
+        classType?: number;
+        isAdept?: boolean;
+        plug?: { plugCategoryIdentifier?: string };
+        preview?: { previewVendorHash?: number };
+        sockets?: {
+          socketCategories?: Array<{ socketCategoryHash: number; socketIndexes: number[] }>;
+        };
       }
     >;
+
+    // Small name tables used to label inventory data
+    type NamedDefs = Record<string, { displayProperties?: { name?: string } }>;
+    const toNames = (data: NamedDefs) => {
+      const names: Record<string, string> = {};
+      for (const [hash, def] of Object.entries(data)) {
+        if (def.displayProperties?.name) {
+          names[hash] = def.displayProperties.name;
+        }
+      }
+      return names;
+    };
+    const definitionNames: DefinitionNames = {
+      socketCategories: toNames((await socketCategoriesResponse.json()) as NamedDefs),
+      stats: toNames((await statsResponse.json()) as NamedDefs),
+      buckets: toNames((await bucketsResponse.json()) as NamedDefs),
+      objectives: {},
+    };
+    // Only objectives with a label are useful (~7k of ~11k entries)
+    const objectivesData = (await objectivesResponse.json()) as Record<
+      string,
+      { progressDescription?: string; inProgressValueStyle?: number; completedValueStyle?: number }
+    >;
+    for (const [hash, o] of Object.entries(objectivesData)) {
+      if (o.progressDescription) {
+        definitionNames.objectives![hash] = [
+          o.progressDescription,
+          o.inProgressValueStyle ?? 0,
+          o.completedValueStyle ?? 0,
+        ];
+      }
+    }
+
+    // Vendors: the full table is ~38 MB; keep only names and display category names (~150 KB)
+    const vendorsData = (await vendorsResponse.json()) as Record<
+      string,
+      {
+        displayProperties?: { name?: string; subtitle?: string };
+        displayCategories?: Array<{ index: number; displayProperties?: { name?: string } }>;
+      }
+    >;
+    definitionNames.vendors = {};
+    for (const [hash, v] of Object.entries(vendorsData)) {
+      if (v.displayProperties?.name) {
+        const categories: string[] = [];
+        (v.displayCategories || []).forEach((c, i) => {
+          categories[c.index ?? i] = c.displayProperties?.name || '';
+        });
+        definitionNames.vendors[hash] = [
+          v.displayProperties.name,
+          v.displayProperties.subtitle || '',
+          Array.from(categories, (c) => c || ''),
+        ];
+      }
+    }
 
     const seasonsData = (await seasonsResponse.json()) as Record<
       string,
@@ -286,6 +424,19 @@ export class ManifestCache {
           seasonHash: item.seasonHash,
           iconWatermark: item.iconWatermark,
           collectibleHash: item.collectibleHash,
+          itemTypeDisplayName: item.itemTypeDisplayName || undefined,
+          bucketTypeHash: item.inventory?.bucketTypeHash,
+          classType: item.classType,
+          isAdept: item.isAdept || undefined,
+          plugCategoryIdentifier: item.plug?.plugCategoryIdentifier,
+          previewVendorHash: item.preview?.previewVendorHash || undefined,
+          // Socket layout is only needed for gear (armor = 2, weapon = 3)
+          socketCategories:
+            (item.itemType === 2 || item.itemType === 3) && item.sockets?.socketCategories
+              ? item.sockets.socketCategories.map(
+                  (c) => [c.socketCategoryHash, c.socketIndexes] as [number, number[]]
+                )
+              : undefined,
         };
       }
     }
@@ -295,11 +446,13 @@ export class ManifestCache {
     await writeFile(ITEMS_CACHE_FILE, JSON.stringify(processedItems));
     await writeFile(join(CACHE_DIR, 'seasons.json'), JSON.stringify(seasonsLookup));
     await writeFile(join(CACHE_DIR, 'collectibles.json'), JSON.stringify(collectiblesLookup));
+    await writeFile(DEFINITIONS_CACHE_FILE, JSON.stringify(definitionNames));
     await writeFile(
       MANIFEST_VERSION_FILE,
       JSON.stringify({
         version: manifestData.Response.version,
         downloadedAt: new Date().toISOString(),
+        schemaVersion: CACHE_SCHEMA_VERSION,
       })
     );
 
@@ -342,6 +495,35 @@ export class ManifestCache {
         }
       }
 
+      if (existsSync(DEFINITIONS_CACHE_FILE)) {
+        const defs = JSON.parse(
+          await readFile(DEFINITIONS_CACHE_FILE, 'utf-8')
+        ) as Partial<DefinitionNames>;
+        const fill = (target: Map<number, string>, source?: Record<string, string>) => {
+          target.clear();
+          for (const [hash, name] of Object.entries(source || {})) {
+            target.set(Number(hash), name);
+          }
+        };
+        fill(this.socketCategoryNames, defs.socketCategories);
+        fill(this.statNames, defs.stats);
+        fill(this.bucketNames, defs.buckets);
+        this.objectives.clear();
+        for (const [hash, [description, inProgress, completed]] of Object.entries(
+          defs.objectives || {}
+        )) {
+          this.objectives.set(Number(hash), {
+            description,
+            inProgressValueStyle: inProgress,
+            completedValueStyle: completed,
+          });
+        }
+        this.vendors.clear();
+        for (const [hash, [name, subtitle, categories]] of Object.entries(defs.vendors || {})) {
+          this.vendors.set(Number(hash), { name, subtitle, categories });
+        }
+      }
+
       this.items.clear();
       this.itemsByName.clear();
 
@@ -379,6 +561,7 @@ export class ManifestCache {
       const needsUpdate =
         !cachedVersion ||
         cachedVersion.version !== currentVersion ||
+        cachedVersion.schemaVersion !== CACHE_SCHEMA_VERSION ||
         this.isCacheExpired(cachedVersion);
 
       if (needsUpdate) {
@@ -386,7 +569,9 @@ export class ManifestCache {
           ? 'no cache'
           : cachedVersion.version !== currentVersion
             ? 'version mismatch'
-            : 'cache expired';
+            : cachedVersion.schemaVersion !== CACHE_SCHEMA_VERSION
+              ? 'cache format upgrade'
+              : 'cache expired';
         console.error(
           `[ManifestCache] Manifest update needed (${reason}). Current: ${currentVersion}, Cached: ${cachedVersion?.version || 'none'}`
         );
@@ -617,6 +802,26 @@ export class ManifestCache {
 
   getItem(hash: number): ItemDefinition | undefined {
     return this.items.get(hash);
+  }
+
+  getSocketCategoryName(hash: number): string | undefined {
+    return this.socketCategoryNames.get(hash);
+  }
+
+  getStatName(hash: number): string | undefined {
+    return this.statNames.get(hash);
+  }
+
+  getBucketName(hash: number): string | undefined {
+    return this.bucketNames.get(hash);
+  }
+
+  getObjective(hash: number): CachedObjective | undefined {
+    return this.objectives.get(hash);
+  }
+
+  getVendor(hash: number): CachedVendor | undefined {
+    return this.vendors.get(hash);
   }
 
   get isInitialized(): boolean {

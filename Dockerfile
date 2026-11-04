@@ -43,6 +43,8 @@ USER destiny
 # BUNGIE_API_KEY - Required: Your Bungie API key
 # LOG_LEVEL - Optional: debug, info, warn, error (default: info)
 # CACHE_TTL_HOURS - Optional: Manifest cache TTL in hours (default: 24)
+# BUNGIE_CLIENT_ID / BUNGIE_CLIENT_SECRET - Optional: OAuth for your own inventory/vault.
+#   Run the login (npm run auth) on the host and mount ~/.destiny2-mcp to /home/destiny/.destiny2-mcp
 
 ENV NODE_ENV=production
 

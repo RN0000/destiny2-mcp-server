@@ -10,6 +10,7 @@ import {
   DestinyComponentType,
   DestinyActivityHistoryEntry,
 } from '../types/index.js';
+import { resolveItem, filterItems, formatItemLine } from '../services/inventory.js';
 import {
   getDayOneTriumphHashes,
   getDayOneBoost,
@@ -643,7 +644,7 @@ export function registerTools(
 
   server.tool(
     'get_character',
-    'Get detailed information about a specific Destiny 2 character',
+    'Get detailed information about a specific Destiny 2 character, including equipped weapons/armor (with perks when the profile is public)',
     {
       membershipType: z.number().describe('Platform type'),
       membershipId: z.string().describe('Destiny membership ID'),
@@ -680,19 +681,43 @@ export function registerTools(
 
         if (char.stats) {
           output += '## Stats\n\n';
-          const statNames: Record<string, string> = {
-            '2996146975': 'Mobility',
-            '392767087': 'Resilience',
-            '1943323491': 'Recovery',
-            '1735777505': 'Discipline',
-            '144602215': 'Intellect',
-            '4244567218': 'Strength',
+          // Fallback only: the manifest has the current names (renamed in Edge of Fate,
+          // e.g. Mobility -> Weapons, Intellect -> Super)
+          const fallbackStatNames: Record<string, string> = {
+            '2996146975': 'Weapons',
+            '392767087': 'Health',
+            '1943323491': 'Class',
+            '1735777505': 'Grenade',
+            '144602215': 'Super',
+            '4244567218': 'Melee',
+            '1935470627': 'Power',
           };
 
           for (const [hash, value] of Object.entries(char.stats)) {
-            const name = statNames[hash] || hash;
+            const name = manifestCache.getStatName(Number(hash)) || fallbackStatNames[hash] || hash;
             output += `- **${name}:** ${value}\n`;
           }
+        }
+
+        // Equipped gear (component 205) with instance data/perks when the profile exposes them
+        const equipped = result.equipment?.data?.items || [];
+        const gear = filterItems(
+          equipped.map((item) =>
+            resolveItem(
+              { item, location: 'equipped', characterId },
+              result.itemComponents,
+              manifestCache
+            )
+          ),
+          { category: 'gear' }
+        );
+        if (gear.length > 0) {
+          output += '\n## Equipped Gear\n';
+          for (const item of gear) {
+            output += `\n**${item.slot}**\n` + formatItemLine(item, 'perks');
+          }
+        } else if (result.equipment?.privacy && result.equipment.privacy !== 1) {
+          output += '\n_Equipped gear is private for this player._\n';
         }
 
         return {

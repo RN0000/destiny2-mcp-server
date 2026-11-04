@@ -5,9 +5,21 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { BungieApiClient } from './api/index.js';
 import { ManifestCache } from './services/index.js';
-import { registerTools, registerLeaderboardTools, registerRaidHubTools } from './tools/index.js';
+import {
+  registerTools,
+  registerLeaderboardTools,
+  registerRaidHubTools,
+  registerInventoryTools,
+} from './tools/index.js';
 import { RaidHubClient } from './api/index.js';
-import { loadConfig, getConfigHelp, isValidApiKeyFormat, type Config } from './config.js';
+import {
+  loadConfig,
+  getConfigHelp,
+  isValidApiKeyFormat,
+  isOAuthConfigured,
+  type Config,
+} from './config.js';
+import { BungieOAuth } from './auth/oauth.js';
 import dotenv from 'dotenv';
 import logger from './services/logger.js';
 
@@ -45,11 +57,23 @@ const server = new McpServer({
   version: VERSION,
 });
 
+// Optional OAuth (own inventory/vault/perks). Without it the server behaves exactly as before.
+const oauth = isOAuthConfigured(config)
+  ? new BungieOAuth({
+      clientId: config.BUNGIE_CLIENT_ID!,
+      clientSecret: config.BUNGIE_CLIENT_SECRET!,
+      apiKey: config.BUNGIE_API_KEY,
+      tokenFile: config.BUNGIE_TOKEN_FILE,
+      timeoutMs: config.API_TIMEOUT_MS,
+    })
+  : undefined;
+
 // Create the Bungie API client with config
 const bungieClient = new BungieApiClient(config.BUNGIE_API_KEY, {
   rateLimitMs: config.API_RATE_LIMIT_MS,
   maxRetries: config.API_MAX_RETRIES,
   timeoutMs: config.API_TIMEOUT_MS,
+  tokenProvider: oauth,
 });
 
 // Create the manifest cache for local item search with config
@@ -60,6 +84,21 @@ const manifestCache = new ManifestCache(config.BUNGIE_API_KEY, {
 
 // Register all Destiny 2 tools
 registerTools(server, bungieClient, manifestCache);
+
+// Register OAuth-backed tools for the user's own gear
+if (oauth) {
+  registerInventoryTools(server, bungieClient, manifestCache, oauth);
+  oauth
+    .getStatus()
+    .then((s) =>
+      logger.info(
+        s.loggedIn
+          ? 'OAuth enabled: get_my_profile, get_inventory, get_item_instance, get_vendors registered'
+          : 'OAuth configured but not logged in yet - run `npm run auth`'
+      )
+    )
+    .catch(() => undefined);
+}
 
 // Register leaderboard tools (World's First data)
 registerLeaderboardTools(server);
@@ -248,17 +287,13 @@ If you encounter a raw hash, use:
   })
 );
 
-server.prompt(
-  'pantheon_helper',
-  'Helper for Pantheon activity names and hashes',
-  {},
-  () => ({
-    messages: [
-      {
-        role: 'user',
-        content: {
-          type: 'text',
-          text: `# Pantheon Helper
+server.prompt('pantheon_helper', 'Helper for Pantheon activity names and hashes', {}, () => ({
+  messages: [
+    {
+      role: 'user',
+      content: {
+        type: 'text',
+        text: `# Pantheon Helper
 
 Use this helper when users ask about Pantheon activities.
 
@@ -279,11 +314,10 @@ Use this helper when users ask about Pantheon activities.
 
 - Pantheon has multiple legacy/reprise entries in DestinyActivityDefinition.
 - The three hashes above are the active set to prioritize in responses.`,
-        },
       },
-    ],
-  })
-);
+    },
+  ],
+}));
 
 // Start the server with stdio transport
 async function main() {

@@ -39,9 +39,9 @@ Go to [Bungie Developer Portal](https://www.bungie.net/en/Application) and creat
 
 - **Application Name**: `MCP Server for LLM` (or your preferred name)
 - **Application Status**: `Private`
-- **OAuth Client Type**: `Not applicable`
-- **Redirect URL**: Leave empty
-- **Scope**: Not applicable (server uses API key only, no OAuth)
+- **OAuth Client Type**: `Not applicable` (or `Confidential` for the optional OAuth tools, see step 3)
+- **Redirect URL**: Leave empty (or `https://localhost:7777/callback` for OAuth)
+- **Scope**: Not applicable (or *Read your Destiny 2 information* for OAuth)
 - **Origin Header**: `*`
 
 After creating, copy your **API Key** (32-character hex string).
@@ -51,6 +51,47 @@ After creating, copy your **API Key** (32-character hex string).
 ```env
 BUNGIE_API_KEY=your-32-character-hex-key
 ```
+
+#### 3. (Optional) Your own inventory, vault & rolled perks (OAuth)
+
+Public endpoints only show what other players can see. To let the server read **your own**
+character inventories, vault, and the actual perks on every copy, log in with Bungie OAuth once.
+Without these settings the server works exactly as before.
+
+1. In the [Bungie Developer Portal](https://www.bungie.net/en/Application), edit your application:
+   - **OAuth Client Type**: `Confidential` (gives a client secret and refresh tokens)
+   - **Redirect URL**: `https://localhost:7777/callback` (Bungie requires HTTPS; any port works if it matches `BUNGIE_REDIRECT_URI`)
+   - **Scope**: check **Read your Destiny 2 information (Vault, Inventory, and Vendors)**
+2. Copy the **OAuth client_id** and **OAuth client_secret** into `.env`:
+
+   ```env
+   BUNGIE_CLIENT_ID=12345
+   BUNGIE_CLIENT_SECRET=your-client-secret
+   # Optional (defaults shown)
+   BUNGIE_REDIRECT_URI=https://localhost:7777/callback
+   BUNGIE_TOKEN_FILE=~/.destiny2-mcp/oauth-tokens.json
+   ```
+
+3. Log in once:
+
+   ```bash
+   npm run auth          # from source
+   destiny2-mcp-auth     # global npm install
+   ```
+
+   Your browser opens Bungie's login page. After you approve, Bungie redirects to
+   `https://localhost:7777/callback`, where a small local HTTPS server (self-signed certificate,
+   created with `openssl` in `~/.destiny2-mcp/`; on Windows Git's bundled openssl is found automatically, or set `OPENSSL_PATH`) catches the code. Your browser will warn about the
+   certificate; choose *Advanced → Proceed*. No `openssl`, or the page won't load? Copy the full URL
+   from the address bar and paste it into the terminal instead.
+
+4. Restart your MCP client and ask e.g. *"show my equipped weapons with perks"* or *"does Banshee sell anything with Slideshot?"*.
+
+Tokens are stored in `~/.destiny2-mcp/oauth-tokens.json` (outside the repo, mode 0600), are never
+logged, and refresh automatically. Access tokens last ~1 hour, and the login (refresh token) lasts ~90 days.
+After that, tools tell you to run `npm run auth` again. With Docker, mount the token directory:
+`-v ~/.destiny2-mcp:/home/destiny/.destiny2-mcp` and pass `BUNGIE_CLIENT_ID` / `BUNGIE_CLIENT_SECRET`.
+Run the login on the host, since the container has no browser.
 
 ### Running
 
@@ -76,7 +117,9 @@ Add to claude_desktop_config.json:
     "destiny2": {
       "command": "destiny2-mcp-server",
       "env": {
-        "BUNGIE_API_KEY": "your-api-key"
+        "BUNGIE_API_KEY": "your-api-key",
+        "BUNGIE_CLIENT_ID": "optional-oauth-client-id",
+        "BUNGIE_CLIENT_SECRET": "optional-oauth-client-secret"
       }
     }
   }
@@ -289,7 +332,7 @@ Top by Playtime:
 | `search_player` | Exact Bungie name lookup (requires #code) |
 | `find_players` | Fuzzy search by partial name with confidence scores + cross-save primary detection |
 | `get_profile` | Full player profile with characters, clan, triumph scores |
-| `get_character` | Detailed character info and equipped gear |
+| `get_character` | Detailed character info and equipped gear (with perks when the profile is public) |
 | `get_activity_history` | Recent activities with time played |
 | `get_activity_stats` | Aggregated activity statistics with pagination (up to 1000), customizable fields, and activity filtering |
 | `get_pgcr` | Post-game carnage report with time data |
@@ -304,6 +347,14 @@ Top by Playtime:
 | `get_item_image` | Item screenshot or icon (supports imageType parameter) |
 | `get_activity_definition` | Activity/encounter details from manifest |
 | `get_plug_set` | Available perks for specific weapon/armor slots |
+
+### Your Own Gear (optional, requires OAuth login)
+| Tool | Description |
+|------|-------------|
+| `get_my_profile` | Your linked platforms, Cross Save primary, and characters (no Bungie Name needed) |
+| `get_inventory` | Equipped / character inventory / vault items with rolled perks. Filters: name, slot, element, rarity, class, crafted, adept; `wantedPerks` for god-roll matching; compact summary for large results |
+| `get_item_instance` | One item by instance ID: every socket and selectable perk, mods, masterwork, stats, kill tracker, crafted level/shaping date and catalyst progress |
+| `get_vendors` | What vendors (Banshee-44, Xûr, Ada-1, …) sell your character right now: actual perk rolls, prices, refresh times, purchase blockers. Search across vendors with `wantedPerks`; `includeSubVendors` also covers sub-screens like weekly reward screens, exotic kiosks and Xûr's gear offers. Read-only: the API cannot buy items |
 
 ### World's First Leaderboard Tools
 | Tool | Description |

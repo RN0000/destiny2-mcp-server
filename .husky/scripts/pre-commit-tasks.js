@@ -29,7 +29,7 @@ try {
 console.log('2️⃣  Validating version consistency...');
 try {
   const validateScript = path.join(__dirname, 'validate-versions.js');
-  execSync(`node ${validateScript}`, { stdio: 'inherit' });
+  execSync(`node "${validateScript}"`, { stdio: 'inherit' });
 } catch (error) {
   console.error('❌ Version validation failed');
   process.exit(1);

@@ -62,3 +62,8 @@ scripts/scrape-leaderboards.mjs
 scripts/enrich-leaderboards.mjs
 .leaderboard-cache/
 .pgcr-cache/
+
+# OAuth tokens / local certs (normally stored in ~/.destiny2-mcp, never commit)
+oauth-tokens*.json
+.destiny2-mcp/
+*.pem

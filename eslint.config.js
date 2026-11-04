@@ -23,6 +23,7 @@ export default [
         AbortController: 'readonly',
         Response: 'readonly',
         URL: 'readonly',
+        URLSearchParams: 'readonly',
         Buffer: 'readonly',
         __dirname: 'readonly',
         __filename: 'readonly',
@@ -79,6 +80,9 @@ export default [
         afterEach: 'readonly',
         vi: 'readonly',
         global: 'readonly',
+        URL: 'readonly',
+        URLSearchParams: 'readonly',
+        Buffer: 'readonly',
       },
     },
     plugins: {

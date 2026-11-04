@@ -7,8 +7,12 @@ import type {
   DestinyPostGameCarnageReportData,
   DestinyEntityDefinition,
   UserSearchResponse,
+  DestinyItemComponent,
 } from '../types/index.js';
+import type { ItemComponentSets } from '../services/inventory.js';
 import { DestinyComponentType, DestinyActivityModeType } from '../types/index.js';
+import type { UserMembershipData } from '../auth/membership.js';
+import { redactSecrets } from '../services/logger.js';
 
 const BUNGIE_API_BASE = 'https://www.bungie.net/Platform';
 const BUNGIE_STATS_BASE = 'https://stats.bungie.net/Platform';
@@ -23,7 +27,33 @@ export interface BungieApiClientOptions {
   maxRetries?: number;
   /** Request timeout in milliseconds (default: 30000) */
   timeoutMs?: number;
+  /** Supplies OAuth access tokens for authenticated endpoints (optional) */
+  tokenProvider?: AccessTokenProvider;
 }
+
+/**
+ * Anything that can hand out a valid Bungie OAuth access token (see BungieOAuth)
+ */
+export interface AccessTokenProvider {
+  getAccessToken(): Promise<string>;
+}
+
+/** Response of GET /Destiny2/{type}/Profile/{id}/Character/{characterId}/ */
+export interface DestinyCharacterResponse {
+  character?: { data?: DestinyCharacterComponent };
+  equipment?: { data?: { items: DestinyItemComponent[] }; privacy?: number };
+  itemComponents?: ItemComponentSets;
+}
+
+/** Bungie PlatformErrorCodes that mean the OAuth session is not usable */
+const AUTH_ERROR_CODES = new Set([
+  12, // NotAuthorized / AuthenticationInvalid
+  99, // WebAuthRequired
+  2106, // AuthorizationCodeInvalid / AuthorizationRecordRevoked
+  2107, // AuthorizationRecordExpired
+  2111, // AccessTokenHasExpired
+  2112, // RefreshTokenHasExpired
+]);
 
 /**
  * Error class for Bungie API errors with retry information
@@ -49,7 +79,8 @@ export class BungieApiError extends Error {
 
 export class BungieApiClient {
   private apiKey: string;
-  private options: Required<BungieApiClientOptions>;
+  private options: Required<Omit<BungieApiClientOptions, 'tokenProvider'>>;
+  private tokenProvider?: AccessTokenProvider;
 
   // Simple per-host rate limiter: max N requests per interval
   private static lastRequestTime = 0;
@@ -65,6 +96,12 @@ export class BungieApiClient {
       maxRetries: options.maxRetries ?? 3,
       timeoutMs: options.timeoutMs ?? 30000,
     };
+    this.tokenProvider = options.tokenProvider;
+  }
+
+  /** True when an OAuth token provider is configured */
+  get hasAuth(): boolean {
+    return Boolean(this.tokenProvider);
   }
 
   /**
@@ -87,9 +124,20 @@ export class BungieApiClient {
     return status === 429 || (status >= 500 && status < 600);
   }
 
-  private async fetch<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+  private async fetch<T>(endpoint: string, options: RequestInit = {}, auth = false): Promise<T> {
     const url = endpoint.startsWith('http') ? endpoint : `${BUNGIE_API_BASE}${endpoint}`;
     let lastError: Error | null = null;
+
+    // Resolve the bearer token once, outside the retry loop, so login errors surface directly
+    let accessToken: string | undefined;
+    if (auth) {
+      if (!this.tokenProvider) {
+        throw new BungieApiError(
+          'This tool needs Bungie OAuth. Set BUNGIE_CLIENT_ID and BUNGIE_CLIENT_SECRET, then run `npm run auth`.'
+        );
+      }
+      accessToken = await this.tokenProvider.getAccessToken();
+    }
 
     for (let attempt = 0; attempt <= this.options.maxRetries; attempt++) {
       try {
@@ -115,6 +163,7 @@ export class BungieApiClient {
             headers: {
               'X-API-Key': this.apiKey,
               'Content-Type': 'application/json',
+              ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
               ...options.headers,
             },
           });
@@ -127,8 +176,12 @@ export class BungieApiClient {
               await new Promise((r) => setTimeout(r, delay));
               continue;
             }
+            const authHint =
+              auth && response.status === 401
+                ? ' - Bungie rejected the OAuth token; run `npm run auth` to log in again'
+                : '';
             throw new BungieApiError(
-              `Bungie API error: ${response.status} ${response.statusText}`,
+              `Bungie API error: ${response.status} ${response.statusText}${authHint}`,
               { statusCode: response.status, retryable: this.isRetryableError(response.status) }
             );
           }
@@ -146,11 +199,18 @@ export class BungieApiClient {
               await new Promise((r) => setTimeout(r, delay));
               continue;
             }
-            throw new BungieApiError(`Bungie API error: ${data.ErrorStatus} - ${data.Message}`, {
-              errorCode: data.ErrorCode,
-              errorStatus: data.ErrorStatus,
-              retryable,
-            });
+            const authHint =
+              auth && AUTH_ERROR_CODES.has(data.ErrorCode)
+                ? ' - run `npm run auth` to log in with Bungie again'
+                : '';
+            throw new BungieApiError(
+              `Bungie API error: ${data.ErrorStatus} - ${data.Message}${authHint}`,
+              {
+                errorCode: data.ErrorCode,
+                errorStatus: data.ErrorStatus,
+                retryable,
+              }
+            );
           }
           return data.Response;
         } finally {
@@ -182,13 +242,18 @@ export class BungieApiClient {
       }
     }
 
-    // Sanitize possible leakage of API key in error messages
+    // Sanitize possible leakage of API key / tokens in error messages
     const msg = String(lastError?.message || lastError || 'Unknown error');
-    const redacted = this.apiKey
-      ? msg.replace(new RegExp(this.apiKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), '***')
-      : msg;
-    const e = new BungieApiError(redacted);
-    throw e;
+    const redacted = redactSecrets(msg, [this.apiKey, accessToken]);
+    if (lastError instanceof BungieApiError) {
+      throw new BungieApiError(redacted, {
+        statusCode: lastError.statusCode,
+        errorCode: lastError.errorCode,
+        errorStatus: lastError.errorStatus,
+        retryable: lastError.retryable,
+      });
+    }
+    throw new BungieApiError(redacted);
   }
 
   async searchPlayer(displayName: string, _displayNameCode: number): Promise<UserSearchResponse> {
@@ -241,11 +306,78 @@ export class BungieApiClient {
       DestinyComponentType.Characters,
       DestinyComponentType.CharacterEquipment,
       DestinyComponentType.CharacterProgressions,
+      DestinyComponentType.ItemInstances,
+      DestinyComponentType.ItemSockets,
     ]
-  ): Promise<{ character?: { data?: DestinyCharacterComponent } }> {
+  ): Promise<DestinyCharacterResponse> {
     const componentStr = components.join(',');
-    return this.fetch<{ character?: { data?: DestinyCharacterComponent } }>(
+    return this.fetch<DestinyCharacterResponse>(
       `/Destiny2/${membershipType}/Profile/${membershipId}/Character/${characterId}/?components=${componentStr}`
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Authenticated (OAuth) endpoints
+  // ---------------------------------------------------------------------------
+
+  /** Destiny memberships of the logged-in Bungie.net user */
+  async getMembershipsForCurrentUser(): Promise<UserMembershipData> {
+    return this.fetch<UserMembershipData>('/User/GetMembershipsForCurrentUser/', {}, true);
+  }
+
+  /** Profile request with the user's access token (unlocks vault, inventories, etc.) */
+  async getProfileAuthed<T = DestinyProfileResponse>(
+    membershipType: number,
+    membershipId: string,
+    components: DestinyComponentType[]
+  ): Promise<T> {
+    return this.fetch<T>(
+      `/Destiny2/${membershipType}/Profile/${membershipId}/?components=${components.join(',')}`,
+      {},
+      true
+    );
+  }
+
+  /** All vendors for a character (no item components: Bungie omits them here) */
+  async getVendorsAuthed<T = Record<string, unknown>>(
+    membershipType: number,
+    membershipId: string,
+    characterId: string,
+    components: DestinyComponentType[]
+  ): Promise<T> {
+    return this.fetch<T>(
+      `/Destiny2/${membershipType}/Profile/${membershipId}/Character/${characterId}/Vendors/?components=${components.join(',')}`,
+      {},
+      true
+    );
+  }
+
+  /** One vendor for a character, including item components (actual rolls) */
+  async getVendorAuthed<T = Record<string, unknown>>(
+    membershipType: number,
+    membershipId: string,
+    characterId: string,
+    vendorHash: number,
+    components: DestinyComponentType[]
+  ): Promise<T> {
+    return this.fetch<T>(
+      `/Destiny2/${membershipType}/Profile/${membershipId}/Character/${characterId}/Vendors/${vendorHash}/?components=${components.join(',')}`,
+      {},
+      true
+    );
+  }
+
+  /** Single item instance with the user's access token */
+  async getItemAuthed<T = Record<string, unknown>>(
+    membershipType: number,
+    membershipId: string,
+    itemInstanceId: string,
+    components: DestinyComponentType[]
+  ): Promise<T> {
+    return this.fetch<T>(
+      `/Destiny2/${membershipType}/Profile/${membershipId}/Item/${itemInstanceId}/?components=${components.join(',')}`,
+      {},
+      true
     );
   }
 

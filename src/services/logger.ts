@@ -13,26 +13,41 @@ function shouldLog(level: LogLevel): boolean {
   return levelOrder[level] >= levelOrder[currentLevel];
 }
 
-function sanitize(msg: unknown): string {
-  const text = typeof msg === 'string' ? msg : JSON.stringify(msg);
-  const apiKey = process.env.BUNGIE_API_KEY;
+const escapeRegex = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+/**
+ * Removes secrets (API key, OAuth client secret, bearer/refresh tokens) from text.
+ * Exported so error messages can be scrubbed before they reach the MCP client.
+ */
+export function redactSecrets(text: string, extraSecrets: Array<string | undefined> = []): string {
   let sanitized = text;
 
-  // Replace actual API key value if present and long enough to be safe
-  if (apiKey && apiKey.length > 8) {
-    const keyRegex = new RegExp(apiKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g');
-    sanitized = sanitized.replace(keyRegex, '***REDACTED***');
+  // Replace actual secret values if present and long enough to be safe
+  const secrets = [process.env.BUNGIE_API_KEY, process.env.BUNGIE_CLIENT_SECRET, ...extraSecrets];
+  for (const secret of secrets) {
+    if (secret && secret.length > 8) {
+      sanitized = sanitized.replace(new RegExp(escapeRegex(secret), 'g'), '***REDACTED***');
+    }
   }
 
   // Sanitize common patterns
-  sanitized = sanitized
+  return sanitized
     .replace(/(BUNGIE_API_KEY=)[^\s&]+/g, '$1***') // env var
+    .replace(/(BUNGIE_CLIENT_SECRET=)[^\s&]+/g, '$1***') // env var
     .replace(/(["']apiKey["']\s*:\s*["'])[^"']+(["'])/g, '$1***$2') // JSON key
     .replace(/(X-API-Key:\s*)[^\s,}]+/g, '$1***') // HTTP header
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1***') // Authorization header
+    .replace(/(Basic\s+)[A-Za-z0-9+/=]+/g, '$1***') // Basic auth header
+    .replace(
+      /((?<![A-Za-z])["']?(?:access_token|refresh_token|accessToken|refreshToken|client_secret|code)["']?\s*[:=]\s*["']?)[^"'&\s,}]+/g,
+      '$1***'
+    ) // token fields / OAuth code
     .replace(/([?&]api[_-]?key=)[^&\s]+/g, '$1***'); // URL param
+}
 
-  return sanitized;
+function sanitize(msg: unknown): string {
+  const text = typeof msg === 'string' ? msg : JSON.stringify(msg);
+  return redactSecrets(text);
 }
 
 function log(level: LogLevel, msg: unknown, meta?: Record<string, unknown>) {

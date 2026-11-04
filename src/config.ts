@@ -63,10 +63,44 @@ const EnvSchema = z
       .transform((v) => (v ? v.toLowerCase() === 'true' : false))
       .pipe(z.boolean())
       .describe('Enable RaidHub integration (true/false)'),
+
+    // OAuth (optional) - enables reading your own inventory, vault, and rolled perks
+    BUNGIE_CLIENT_ID: z
+      .string()
+      .regex(/^\d+$/, 'BUNGIE_CLIENT_ID must be numeric (OAuth client_id from your Bungie app)')
+      .optional()
+      .describe('OAuth client_id from https://www.bungie.net/en/Application'),
+
+    BUNGIE_CLIENT_SECRET: z
+      .string()
+      .min(1)
+      .optional()
+      .describe('OAuth client_secret (Confidential client type)'),
+
+    BUNGIE_REDIRECT_URI: z
+      .string()
+      .url('BUNGIE_REDIRECT_URI must be a valid URL')
+      .refine((v) => v.startsWith('https://'), 'BUNGIE_REDIRECT_URI must use https://')
+      .default('https://localhost:7777/callback')
+      .describe('OAuth redirect URL registered in your Bungie app'),
+
+    BUNGIE_TOKEN_FILE: z
+      .string()
+      .optional()
+      .describe('Where OAuth tokens are stored (default: ~/.destiny2-mcp/oauth-tokens.json)'),
   })
   .refine((data) => !(data.USE_RAIDHUB && !data.RAIDHUB_API_KEY), {
     message: 'RAIDHUB_API_KEY is required when USE_RAIDHUB is true',
     path: ['RAIDHUB_API_KEY'],
+  })
+  .refine((data) => !(data.BUNGIE_CLIENT_ID && !data.BUNGIE_CLIENT_SECRET), {
+    message:
+      'BUNGIE_CLIENT_SECRET is required when BUNGIE_CLIENT_ID is set (use a Confidential OAuth client)',
+    path: ['BUNGIE_CLIENT_SECRET'],
+  })
+  .refine((data) => !(data.BUNGIE_CLIENT_SECRET && !data.BUNGIE_CLIENT_ID), {
+    message: 'BUNGIE_CLIENT_ID is required when BUNGIE_CLIENT_SECRET is set',
+    path: ['BUNGIE_CLIENT_ID'],
   });
 
 /**
@@ -130,6 +164,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 }
 
 /**
+ * Returns true when OAuth client credentials are configured
+ */
+export function isOAuthConfigured(config: Config): boolean {
+  return Boolean(config.BUNGIE_CLIENT_ID && config.BUNGIE_CLIENT_SECRET);
+}
+
+/**
  * Checks if API key format is valid (more lenient for future format changes)
  */
 export function isValidApiKeyFormat(key: string): boolean {
@@ -167,6 +208,13 @@ Optional Environment Variables:
   API_TIMEOUT_MS    API request timeout in ms (default: 30000, range: 5000-60000)
   RAIDHUB_API_KEY   Optional RaidHub API key (required if USE_RAIDHUB=true)
   USE_RAIDHUB       Enable RaidHub integration: true or false (default: false)
+
+Optional OAuth (enables get_my_profile, get_inventory, get_item_instance):
+  BUNGIE_CLIENT_ID      OAuth client_id of your Bungie app (Confidential client type)
+  BUNGIE_CLIENT_SECRET  OAuth client_secret
+  BUNGIE_REDIRECT_URI   Redirect URL registered in the app (default: https://localhost:7777/callback)
+  BUNGIE_TOKEN_FILE     Token storage path (default: ~/.destiny2-mcp/oauth-tokens.json)
+  Then run: npm run auth   (or: destiny2-mcp-auth)
 
 Example .env file:
   BUNGIE_API_KEY=your32characterhexkeyhere12345678
