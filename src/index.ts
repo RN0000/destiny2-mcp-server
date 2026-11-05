@@ -87,13 +87,18 @@ registerTools(server, bungieClient, manifestCache);
 
 // Register OAuth-backed tools for the user's own gear
 if (oauth) {
-  registerInventoryTools(server, bungieClient, manifestCache, oauth);
+  registerInventoryTools(server, bungieClient, manifestCache, oauth, {
+    writeTools: config.ENABLE_WRITE_TOOLS,
+  });
   oauth
     .getStatus()
     .then((s) =>
       logger.info(
         s.loggedIn
-          ? 'OAuth enabled: get_my_profile, get_inventory, get_item_instance, get_vendors registered'
+          ? 'OAuth enabled: get_my_profile, get_inventory, get_item_instance, get_vendors, get_artifact, get_collections, get_quests, get_item_sockets, get_loadouts registered' +
+              (config.ENABLE_WRITE_TOOLS
+                ? '; write tools enabled: transfer_item, equip_items, set_item_lock, pull_from_postmaster, insert_plug, equip_loadout'
+                : '')
           : 'OAuth configured but not logged in yet - run `npm run auth`'
       )
     )

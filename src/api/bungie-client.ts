@@ -381,6 +381,77 @@ export class BungieApiClient {
     );
   }
 
+  // ---------------------------------------------------------------------------
+  // Authenticated actions (write). Bungie only allows these on the logged-in account.
+  // ---------------------------------------------------------------------------
+
+  private async postAction<T>(endpoint: string, body: Record<string, unknown>): Promise<T> {
+    return this.fetch<T>(endpoint, { method: 'POST', body: JSON.stringify(body) }, true);
+  }
+
+  /** Move an item between a character's inventory and the vault (one hop) */
+  async transferItem(body: {
+    itemReferenceHash: number;
+    stackSize: number;
+    transferToVault: boolean;
+    itemId: string;
+    characterId: string;
+    membershipType: number;
+  }): Promise<number> {
+    return this.postAction<number>('/Destiny2/Actions/Items/TransferItem/', body);
+  }
+
+  /** Move an item from the character's postmaster into their inventory (or vault if full) */
+  async pullFromPostmaster(body: {
+    itemReferenceHash: number;
+    stackSize: number;
+    itemId: string;
+    characterId: string;
+    membershipType: number;
+  }): Promise<number> {
+    return this.postAction<number>('/Destiny2/Actions/Items/PullFromPostmaster/', body);
+  }
+
+  /** Equip items that are already in the character's inventory */
+  async equipItems(body: {
+    itemIds: string[];
+    characterId: string;
+    membershipType: number;
+  }): Promise<{ equipResults?: Array<{ itemInstanceId: string; equipStatus: number }> }> {
+    return this.postAction('/Destiny2/Actions/Items/EquipItems/', body);
+  }
+
+  async setItemLockState(body: {
+    state: boolean;
+    itemId: string;
+    characterId: string;
+    membershipType: number;
+  }): Promise<number> {
+    return this.postAction<number>('/Destiny2/Actions/Items/SetLockState/', body);
+  }
+
+  /**
+   * Insert a "free and reversible" plug: weapon perks already unlocked on the item, armor mods,
+   * shaders, ornaments, subclass abilities/aspects/fragments.
+   */
+  async insertSocketPlugFree<T = Record<string, unknown>>(body: {
+    plug: { socketIndex: number; socketArrayType: number; plugItemHash: number };
+    itemId: string;
+    characterId: string;
+    membershipType: number;
+  }): Promise<T> {
+    return this.postAction<T>('/Destiny2/Actions/Items/InsertSocketPlugFree/', body);
+  }
+
+  /** Equip one of the character's in-game loadouts */
+  async equipLoadout(body: {
+    loadoutIndex: number;
+    characterId: string;
+    membershipType: number;
+  }): Promise<number> {
+    return this.postAction<number>('/Destiny2/Actions/Loadouts/EquipLoadout/', body);
+  }
+
   async getActivityHistory(
     membershipType: number,
     membershipId: string,

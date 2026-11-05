@@ -89,7 +89,17 @@ Without these settings the server works exactly as before.
 
 Tokens are stored in `~/.destiny2-mcp/oauth-tokens.json` (outside the repo, mode 0600), are never
 logged, and refresh automatically. Access tokens last ~1 hour, and the login (refresh token) lasts ~90 days.
-After that, tools tell you to run `npm run auth` again. With Docker, mount the token directory:
+After that, tools tell you to run `npm run auth` again.
+
+**Changing things (optional):** set `ENABLE_WRITE_TOOLS=true` to also register tools that move,
+equip and lock items, pull from the postmaster, swap subclass abilities/aspects/fragments, armor
+mods, weapon perks, shaders and ornaments, and equip in-game loadouts. Your Bungie app also needs
+the scope **Move or equip Destiny gear and other items** (re-run `npm run auth` after adding it).
+Everything they do is reversible in game: the API can't dismantle, buy, or spend materials, and
+plug swaps only use Bungie's "free" socket changes. Equipping and swapping need the character in
+orbit, a social space, or offline.
+
+With Docker, mount the token directory:
 `-v ~/.destiny2-mcp:/home/destiny/.destiny2-mcp` and pass `BUNGIE_CLIENT_ID` / `BUNGIE_CLIENT_SECRET`.
 Run the login on the host, since the container has no browser.
 
@@ -354,7 +364,22 @@ Top by Playtime:
 | `get_my_profile` | Your linked platforms, Cross Save primary, and characters (no Bungie Name needed) |
 | `get_inventory` | Equipped / character inventory / vault items with rolled perks. Filters: name, slot, element, rarity, class, crafted, adept; `wantedPerks` for god-roll matching; compact summary for large results |
 | `get_item_instance` | One item by instance ID: every socket and selectable perk, mods, masterwork, stats, kill tracker, crafted level/shaping date and catalyst progress |
+| `get_artifact` | Your seasonal artifact: level, unlock points earned/used, all perks per tier with descriptions, and which are active on a character |
+| `get_collections` | Your Collections: without filters, the category tree with acquired/total counts; with filters, entries marked owned/missing with their source. Filters: `category` ("Exotic Weapons", "Armor > Warlock > Endgame", "Shaders"), `status` (missing/acquired), `name`, `source` (e.g. "Garden of Salvation", "Trials"), `itemType`, `rarity`; `characterId` for class-specific armor |
 | `get_vendors` | What vendors (Banshee-44, Xûr, Ada-1, …) sell your character right now: actual perk rolls, prices, refresh times, purchase blockers. Search across vendors with `wantedPerks`; `includeSubVendors` also covers sub-screens like weekly reward screens, exotic kiosks and Xûr's gear offers. Read-only: the API cannot buy items |
+| `get_quests` | Your quests and bounties with the current step and objective progress: quest line, step N of M, what the step asks for, each objective (kills, percent, checkboxes), tracked quest first, bounty expiry. Filters: `name` (also matches step text, e.g. a weapon name), `kind`, `status` (`complete` = ready to turn in), `characterId` / `allCharacters`, `details` |
+| `get_item_sockets` | Swappable sockets of an item or subclass: current plug and your unlocked options (super, abilities, aspects, fragments, armor mods, weapon perks, shaders, ornaments). Target by `itemInstanceId` or `subclass` name; default is the equipped subclass |
+| `get_loadouts` | Your character's in-game loadout slots with names and items |
+
+### Changing Your Gear (optional, requires OAuth + `ENABLE_WRITE_TOOLS=true`)
+| Tool | Description |
+|------|-------------|
+| `transfer_item` | Move an item to the vault or another character (character to character goes through the vault) |
+| `equip_items` | Equip items on a character, moving them there first if needed |
+| `set_item_lock` | Lock or unlock an item |
+| `pull_from_postmaster` | Pull all (or chosen) postmaster items into the character's inventory |
+| `insert_plug` | Swap a plug by name: subclass super/abilities/aspects/fragments, armor mods, unlocked weapon perks, shaders, ornaments. Uses an empty slot when the plug fits several, or `socketIndex` |
+| `equip_loadout` | Equip an in-game loadout by index |
 
 ### World's First Leaderboard Tools
 | Tool | Description |

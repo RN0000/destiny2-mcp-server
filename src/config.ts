@@ -88,6 +88,15 @@ const EnvSchema = z
       .string()
       .optional()
       .describe('Where OAuth tokens are stored (default: ~/.destiny2-mcp/oauth-tokens.json)'),
+
+    ENABLE_WRITE_TOOLS: z
+      .string()
+      .default('false')
+      .transform((v) => (v ? v.toLowerCase() === 'true' : false))
+      .pipe(z.boolean())
+      .describe(
+        'Register tools that change your account (move/equip/lock items, swap perks/mods/aspects/fragments, equip loadouts). Requires OAuth.'
+      ),
   })
   .refine((data) => !(data.USE_RAIDHUB && !data.RAIDHUB_API_KEY), {
     message: 'RAIDHUB_API_KEY is required when USE_RAIDHUB is true',
@@ -214,6 +223,8 @@ Optional OAuth (enables get_my_profile, get_inventory, get_item_instance):
   BUNGIE_CLIENT_SECRET  OAuth client_secret
   BUNGIE_REDIRECT_URI   Redirect URL registered in the app (default: https://localhost:7777/callback)
   BUNGIE_TOKEN_FILE     Token storage path (default: ~/.destiny2-mcp/oauth-tokens.json)
+  ENABLE_WRITE_TOOLS    true = also register tools that move/equip/lock items and swap
+                        perks, mods, aspects, fragments and loadouts (default: false)
   Then run: npm run auth   (or: destiny2-mcp-auth)
 
 Example .env file:

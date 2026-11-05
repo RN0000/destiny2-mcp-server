@@ -306,7 +306,7 @@ export function classifyPlug(
   return 'mod';
 }
 
-function rarityName(def: CachedItemDefinition | undefined): string {
+export function rarityName(def: CachedItemDefinition | undefined): string {
   if (def?.tierTypeName) {
     return def.tierTypeName;
   }

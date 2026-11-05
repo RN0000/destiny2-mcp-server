@@ -1,6 +1,6 @@
 /**
  * OAuth-backed tools for the logged-in user's own gear:
- * get_my_profile, get_inventory, get_item_instance
+ * get_my_profile, get_inventory, get_item_instance, get_artifact, get_collections, get_vendors
  *
  * Only registered when BUNGIE_CLIENT_ID / BUNGIE_CLIENT_SECRET are configured.
  */
@@ -43,7 +43,31 @@ import {
   type VendorResponse,
   type VendorsResponse,
 } from '../services/vendors.js';
+import {
+  resolveArtifact,
+  formatArtifact,
+  type ArtifactLookup,
+  type CharacterArtifact,
+  type ProfileArtifact,
+} from '../services/artifact.js';
+import {
+  buildCollections,
+  matchCategories,
+  filterCollections,
+  formatCollectionsOverview,
+  formatCollectionResults,
+  type CollectiblesResponse,
+  type CollectionsLookup,
+} from '../services/collections.js';
+import {
+  collectQuests,
+  filterQuests,
+  formatQuests,
+  type QuestsResponse,
+} from '../services/quests.js';
 import { redactSecrets } from '../services/logger.js';
+import { registerActionTools } from './action-tools.js';
+import type { LoadoutLookup } from '../services/actions.js';
 
 /** Max vendors fetched individually (one request each) for a cross-vendor search */
 const MAX_VENDOR_DETAIL_REQUESTS = 25;
@@ -80,8 +104,9 @@ function errorResult(prefix: string, error: unknown) {
 export function registerInventoryTools(
   server: McpServer,
   client: BungieApiClient,
-  manifest: VendorLookup,
-  oauth: BungieOAuth
+  manifest: VendorLookup & ArtifactLookup & CollectionsLookup & LoadoutLookup,
+  oauth: BungieOAuth,
+  options: { writeTools?: boolean } = {}
 ): void {
   // Memberships rarely change; cache per process (cleared on failure)
   let membershipData: UserMembershipData | null = null;
@@ -277,6 +302,277 @@ export function registerInventoryTools(
         return { content: [{ type: 'text', text: out }] };
       } catch (error) {
         return errorResult('Error fetching inventory', error);
+      }
+    }
+  );
+
+  server.tool(
+    'get_quests',
+    "Get YOUR quests and bounties (via Bungie OAuth) with the CURRENT step and objective progress: quest line, step N of M, what the step asks for, each objective's progress (kills, percent, checkboxes), tracked state, and bounty expiry. " +
+      'Default: most recently played character, everything in progress and complete.',
+    {
+      name: z
+        .string()
+        .optional()
+        .describe(
+          'Quest step, quest line or step text contains (e.g. "Lorentz Driver", "Pantheon", "Edge of Fate")'
+        ),
+      kind: z
+        .enum(['all', 'quests', 'bounties'])
+        .default('all')
+        .describe('Quests, bounties/orders, or both'),
+      status: z
+        .enum(['all', 'in_progress', 'complete'])
+        .default('all')
+        .describe('"complete" = all objectives done (ready to turn in or advance)'),
+      characterId: z
+        .string()
+        .optional()
+        .describe('Character (from get_my_profile). Default: most recently played'),
+      allCharacters: z.boolean().default(false).describe('Include every character'),
+      details: z
+        .boolean()
+        .default(false)
+        .describe('Full step and quest-line descriptions (default: shortened)'),
+      limit: z.number().int().min(1).max(200).default(60).describe('Max entries'),
+      membershipType: MembershipTypeParam,
+    },
+    async ({ name, kind, status, characterId, allCharacters, details, limit, membershipType }) => {
+      try {
+        const { membership } = await resolveMembership(membershipType);
+        const res = await client.getProfileAuthed<
+          QuestsResponse & {
+            characters?: { data?: Record<string, { classType: number; dateLastPlayed: string }> };
+          }
+        >(membership.membershipType, membership.membershipId, [
+          DestinyComponentType.Characters,
+          DestinyComponentType.CharacterInventories,
+          DestinyComponentType.ItemObjectives,
+          DestinyComponentType.StringVariables,
+        ]);
+        const characters = Object.entries(res.characters?.data || {}).sort((a, b) =>
+          b[1].dateLastPlayed.localeCompare(a[1].dateLastPlayed)
+        );
+        const label = (id: string) => {
+          const c = res.characters?.data?.[id];
+          return c ? `${className(c.classType)} (${id})` : id;
+        };
+        let ids: string[];
+        if (allCharacters) {
+          ids = characters.map(([id]) => id);
+        } else {
+          const id = characterId ?? characters[0]?.[0];
+          if (!id || !res.characters?.data?.[id]) {
+            throw new Error(
+              characterId
+                ? `Character ${characterId} not found on this account.`
+                : 'No characters found on this account.'
+            );
+          }
+          ids = [id];
+        }
+
+        const entries = filterQuests(collectQuests(res, ids, manifest), { kind, status, name });
+        const title = allCharacters
+          ? 'Quests & bounties (all characters)'
+          : `Quests & bounties for your ${label(ids[0])}`;
+        return {
+          content: [
+            {
+              type: 'text',
+              text: formatQuests(entries, { title, details, limit, characterLabel: label }),
+            },
+          ],
+        };
+      } catch (error) {
+        return errorResult('Error fetching quests', error);
+      }
+    }
+  );
+
+  server.tool(
+    'get_artifact',
+    "Get YOUR seasonal artifact (via Bungie OAuth): artifact level, unlock points earned/used, and every perk per tier with which ones are ACTIVE on the character and what they do. Active perks are per character. Read-only: perks can't be changed through the API.",
+    {
+      characterId: z
+        .string()
+        .optional()
+        .describe('Character to check (from get_my_profile). Default: most recently played'),
+      activeOnly: z
+        .boolean()
+        .default(false)
+        .describe('Only list the active perks (compact), not all tiers'),
+      descriptions: z.boolean().default(true).describe('Include each perk effect description'),
+      membershipType: MembershipTypeParam,
+    },
+    async ({ characterId, activeOnly, descriptions, membershipType }) => {
+      try {
+        const { membership } = await resolveMembership(membershipType);
+        const res = await client.getProfileAuthed<{
+          characters?: { data?: Record<string, { classType: number; dateLastPlayed: string }> };
+          profileProgression?: { data?: { seasonalArtifact?: ProfileArtifact } };
+          characterProgressions?: {
+            data?: Record<string, { seasonalArtifact?: CharacterArtifact }>;
+          };
+        }>(membership.membershipType, membership.membershipId, [
+          DestinyComponentType.Characters,
+          DestinyComponentType.ProfileProgression,
+          DestinyComponentType.CharacterProgressions,
+        ]);
+
+        const characters = Object.entries(res.characters?.data || {}).sort((a, b) =>
+          b[1].dateLastPlayed.localeCompare(a[1].dateLastPlayed)
+        );
+        const id = characterId ?? characters[0]?.[0];
+        if (!id || !res.characters?.data?.[id]) {
+          throw new Error(
+            characterId
+              ? `Character ${characterId} not found on this account.`
+              : 'No characters found on this account.'
+          );
+        }
+        const character = res.characters.data[id];
+        const artifact = resolveArtifact(
+          res.profileProgression?.data?.seasonalArtifact,
+          res.characterProgressions?.data?.[id]?.seasonalArtifact,
+          manifest
+        );
+        if (!artifact) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: 'No seasonal artifact data returned (no active artifact this season, or progression data is private).',
+              },
+            ],
+          };
+        }
+        const text = formatArtifact(artifact, {
+          characterLabel: `${className(character.classType)} (${id})`,
+          activeOnly,
+          descriptions,
+        });
+        return { content: [{ type: 'text', text }] };
+      } catch (error) {
+        return errorResult('Error fetching artifact', error);
+      }
+    }
+  );
+
+  server.tool(
+    'get_collections',
+    'Search YOUR Collections (via Bungie OAuth): which weapons, armor, exotics, ornaments, shaders, emblems, ships, etc. you have unlocked or are still missing, with where each one drops. ' +
+      'No filters = category tree with acquired/total counts. Filter by category ("Exotic Weapons", "Armor > Warlock", "Shaders"), status (missing/acquired), name, source (activity/vendor, e.g. "Trials", "Garden of Salvation"), itemType or rarity.',
+    {
+      category: z
+        .string()
+        .optional()
+        .describe(
+          'Category path as shown in game, e.g. "Exotic Weapons", "Exotic > Armor", "Armor > Warlock > Endgame", "Weapons > Heavy", "Shaders", "Emblems"'
+        ),
+      status: z
+        .enum(['all', 'acquired', 'missing'])
+        .default('all')
+        .describe('Only unlocked ("acquired") or not yet unlocked ("missing") entries'),
+      name: z.string().optional().describe('Entry name contains (e.g. "Ace of Spades")'),
+      source: z
+        .string()
+        .optional()
+        .describe(
+          'Source text contains, e.g. "Trials", "Nightfall", "Eververse", "Vow of the Disciple", "Exotic Archive"'
+        ),
+      itemType: z
+        .string()
+        .optional()
+        .describe('Item type contains, e.g. "Hand Cannon", "Rocket Launcher", "Shader", "Ship"'),
+      rarity: z
+        .enum(['exotic', 'legendary', 'rare', 'common', 'basic'])
+        .optional()
+        .describe('Item rarity'),
+      characterId: z
+        .string()
+        .optional()
+        .describe(
+          'Use this character for class-specific entries (armor). Default: unlocked on any character'
+        ),
+      limit: z.number().int().min(1).max(500).default(100).describe('Max entries listed'),
+      membershipType: MembershipTypeParam,
+    },
+    async ({
+      category,
+      status,
+      name,
+      source,
+      itemType,
+      rarity,
+      characterId,
+      limit,
+      membershipType,
+    }) => {
+      try {
+        const { membership } = await resolveMembership(membershipType);
+        const res = await client.getProfileAuthed<
+          CollectiblesResponse & {
+            characters?: { data?: Record<string, { classType: number }> };
+          }
+        >(membership.membershipType, membership.membershipId, [
+          DestinyComponentType.Characters,
+          DestinyComponentType.Collectibles,
+        ]);
+
+        let label = 'account, any character';
+        if (characterId) {
+          const character = res.characters?.data?.[characterId];
+          if (!character) {
+            throw new Error(`Character ${characterId} not found on this account.`);
+          }
+          label = `class items for your ${className(character.classType)} (${characterId})`;
+        }
+
+        const tree = buildCollections(res, manifest, characterId);
+        if (!tree) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: 'No collections data returned (collections may be private, or the manifest cache is outdated - restart the server to refresh it).',
+              },
+            ],
+          };
+        }
+
+        const filter = { status, name, source, itemType, rarity };
+        if (!category && !name && !source && !itemType && !rarity && status === 'all') {
+          return { content: [{ type: 'text', text: formatCollectionsOverview(tree, label) }] };
+        }
+
+        let scope;
+        if (category) {
+          scope = matchCategories(tree, category);
+          if (scope.length === 0) {
+            const top = tree.top
+              .map((h) => tree.categories.get(h))
+              .filter((c) => c !== undefined)
+              .map(
+                (c) =>
+                  `${c.name} (${c.children.map((k) => tree.categories.get(k)?.name).join(', ')})`
+              );
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `No collections category matches "${category}". Categories:\n- ${top.join('\n- ')}`,
+                },
+              ],
+            };
+          }
+        }
+
+        const groups = filterCollections(tree, filter, scope);
+        const text = formatCollectionResults(tree, groups, { label, filter, scope, limit });
+        return { content: [{ type: 'text', text }] };
+      } catch (error) {
+        return errorResult('Error fetching collections', error);
       }
     }
   );
@@ -606,4 +902,9 @@ export function registerInventoryTools(
       }
     }
   );
+
+  // Sockets/loadouts (read) and, when enabled, the account-changing tools
+  registerActionTools(server, client, manifest, resolveMembership, {
+    write: options.writeTools === true,
+  });
 }

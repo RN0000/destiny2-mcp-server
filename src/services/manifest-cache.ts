@@ -12,6 +12,7 @@ const CACHE_DIR = join(homedir(), '.destiny2-mcp', 'cache');
 const MANIFEST_VERSION_FILE = join(CACHE_DIR, 'manifest-version.json');
 const ITEMS_CACHE_FILE = join(CACHE_DIR, 'items.json');
 const DEFINITIONS_CACHE_FILE = join(CACHE_DIR, 'definitions.json');
+const COLLECTIONS_CACHE_FILE = join(CACHE_DIR, 'collections.json');
 
 /**
  * Bump when the shape of cached data changes so existing caches are re-downloaded.
@@ -19,8 +20,54 @@ const DEFINITIONS_CACHE_FILE = join(CACHE_DIR, 'definitions.json');
  * v3: objective descriptions + value styles (kill trackers, crafted level, catalysts),
  *     vendor names / subtitles / display categories
  * v4: preview vendor links (vendor entries that open a sub-screen, e.g. Zavala > Weekly rewards)
+ * v5: seasonal artifact names/tiers; empty item descriptions filled from sandbox perks
+ *     (artifact perks keep their effect text there)
+ * v6: collections - collectible names/sources/items and the presentation-node category tree
+ * v7: per-socket plug set hashes and subclass socket layouts (for swapping aspects, fragments,
+ *     abilities, mods, shaders, ornaments); loadout names
+ * v8: quest-line name, step number/count and description on quest steps
  */
-const CACHE_SCHEMA_VERSION = 4;
+const CACHE_SCHEMA_VERSION = 8;
+
+/** Item types whose socket layout is cached: armor, weapon, subclass */
+function hasSocketLayout(itemType: number): boolean {
+  return itemType === 2 || itemType === 3 || itemType === 16;
+}
+
+/** Collections entry (DestinyCollectibleDefinition) */
+export interface CachedCollectible {
+  name: string;
+  /** e.g. "Source: Exotic Archive at the Tower" */
+  source: string;
+  itemHash?: number;
+  /** 0 = account-wide (profileCollectibles), 1 = per character (characterCollectibles) */
+  scope: number;
+}
+
+/** Collections category (DestinyPresentationNodeDefinition) */
+export interface CachedPresentationNode {
+  name: string;
+  /** Child category hashes, in game order */
+  nodes: number[];
+  /** Collectible hashes directly in this category, in game order */
+  collectibles: number[];
+}
+
+/** collections.json: compact tuples to keep the file small */
+interface CollectionsCache {
+  /** collectibleHash -> [name, source, itemHash, scope] */
+  collectibles: Record<string, [string, string, number, number]>;
+  /** presentationNodeHash -> [name, childNodeHashes, collectibleHashes] */
+  nodes: Record<string, [string, number[], number[]]>;
+}
+
+/** Seasonal artifact name and tier titles */
+export interface CachedArtifact {
+  name: string;
+  description: string;
+  /** tierHash -> display title ("Tier 1") */
+  tiers: Record<string, string>;
+}
 
 /** Vendor name and its display category names (indexed by displayCategoryIndex) */
 export interface CachedVendor {
@@ -57,8 +104,16 @@ interface ItemDefinition {
   isAdept?: boolean;
   /** For plugs (perks, mods, shaders...) e.g. "frames", "barrels", "shader" */
   plugCategoryIdentifier?: string;
-  /** Weapons/armor only: [socketCategoryHash, socketIndexes] pairs */
+  /** Weapons/armor/subclasses only: [socketCategoryHash, socketIndexes] pairs */
   socketCategories?: Array<[number, number[]]>;
+  /**
+   * Weapons/armor/subclasses only: per socket index, the plug set its options come from
+   * (reusable or randomized plug set hash, 0 = none). Unlocked entries are in the profile's
+   * and character's plug sets (aspects, fragments, armor mods, shaders, ornaments).
+   */
+  socketPlugSets?: number[];
+  /** Quest steps: [questLineName, stepNumber (1-based, 0 = unknown), stepCount, lineDescription] */
+  questLine?: [string, number, number, string];
   /** Vendor sub-screen this entry opens when sold/previewed by a vendor */
   previewVendorHash?: number;
 }
@@ -80,6 +135,10 @@ interface DefinitionNames {
   objectives?: Record<string, [string, number, number]>;
   /** vendorHash -> [name, subtitle, displayCategoryNames] */
   vendors?: Record<string, [string, string, string[]]>;
+  /** artifactHash -> artifact name, description, tier titles */
+  artifacts?: Record<string, CachedArtifact>;
+  /** loadoutNameHash -> name ("Raid", "PvP", ...) */
+  loadoutNames?: Record<string, string>;
 }
 
 interface ItemSearchResult {
@@ -183,6 +242,10 @@ export class ManifestCache {
   private bucketNames: Map<number, string> = new Map();
   private objectives: Map<number, CachedObjective> = new Map();
   private vendors: Map<number, CachedVendor> = new Map();
+  private artifacts: Map<number, CachedArtifact> = new Map();
+  private collectibleDefs: Map<number, CachedCollectible> = new Map();
+  private loadoutNames: Map<number, string> = new Map();
+  private presentationNodes: Map<number, CachedPresentationNode> = new Map();
   private initialized = false;
   private apiKey: string;
   private options: Required<ManifestCacheOptions>;
@@ -267,6 +330,10 @@ export class ManifestCache {
             DestinyInventoryBucketDefinition: string;
             DestinyObjectiveDefinition: string;
             DestinyVendorDefinition: string;
+            DestinySandboxPerkDefinition: string;
+            DestinyArtifactDefinition: string;
+            DestinyPresentationNodeDefinition: string;
+            DestinyLoadoutNameDefinition: string;
           };
         };
       };
@@ -284,6 +351,10 @@ export class ManifestCache {
       bucketsResponse,
       objectivesResponse,
       vendorsResponse,
+      sandboxPerksResponse,
+      artifactsResponse,
+      presentationNodesResponse,
+      loadoutNamesResponse,
     ] = await Promise.all([
       fetch(`https://www.bungie.net${paths.DestinyInventoryItemDefinition}`),
       fetch(`https://www.bungie.net${paths.DestinySeasonDefinition}`),
@@ -293,6 +364,10 @@ export class ManifestCache {
       fetch(`https://www.bungie.net${paths.DestinyInventoryBucketDefinition}`),
       fetch(`https://www.bungie.net${paths.DestinyObjectiveDefinition}`),
       fetch(`https://www.bungie.net${paths.DestinyVendorDefinition}`),
+      fetch(`https://www.bungie.net${paths.DestinySandboxPerkDefinition}`),
+      fetch(`https://www.bungie.net${paths.DestinyArtifactDefinition}`),
+      fetch(`https://www.bungie.net${paths.DestinyPresentationNodeDefinition}`),
+      fetch(`https://www.bungie.net${paths.DestinyLoadoutNameDefinition}`),
     ]);
 
     const itemsData = (await itemsResponse.json()) as Record<
@@ -311,8 +386,15 @@ export class ManifestCache {
         isAdept?: boolean;
         plug?: { plugCategoryIdentifier?: string };
         preview?: { previewVendorHash?: number };
+        setData?: {
+          questLineName?: string;
+          questLineDescription?: string;
+          itemList?: Array<{ itemHash: number }>;
+        };
+        perks?: Array<{ perkHash: number }>;
         sockets?: {
           socketCategories?: Array<{ socketCategoryHash: number; socketIndexes: number[] }>;
+          socketEntries?: Array<{ reusablePlugSetHash?: number; randomizedPlugSetHash?: number }>;
         };
       }
     >;
@@ -372,6 +454,49 @@ export class ManifestCache {
       }
     }
 
+    // Sandbox perks carry the effect text for items whose own description is empty
+    // (e.g. artifact perks). Only used to fill those gaps, not cached on its own.
+    const sandboxPerks = (await sandboxPerksResponse.json()) as Record<
+      string,
+      { displayProperties?: { description?: string } }
+    >;
+    const perkDescription = (perks?: Array<{ perkHash: number }>) => {
+      for (const p of perks || []) {
+        const text = sandboxPerks[p.perkHash]?.displayProperties?.description;
+        if (text) {
+          return text;
+        }
+      }
+      return '';
+    };
+
+    const artifactsData = (await artifactsResponse.json()) as Record<
+      string,
+      {
+        displayProperties?: { name?: string; description?: string };
+        tiers?: Array<{ tierHash: number; displayTitle?: string }>;
+      }
+    >;
+    definitionNames.loadoutNames = {};
+    for (const [hash, l] of Object.entries(
+      (await loadoutNamesResponse.json()) as Record<string, { name?: string }>
+    )) {
+      if (l.name) {
+        definitionNames.loadoutNames[hash] = l.name;
+      }
+    }
+
+    definitionNames.artifacts = {};
+    for (const [hash, a] of Object.entries(artifactsData)) {
+      definitionNames.artifacts[hash] = {
+        name: a.displayProperties?.name || 'Seasonal Artifact',
+        description: a.displayProperties?.description || '',
+        tiers: Object.fromEntries(
+          (a.tiers || []).map((t, i) => [String(t.tierHash), t.displayTitle || `Tier ${i + 1}`])
+        ),
+      };
+    }
+
     const seasonsData = (await seasonsResponse.json()) as Record<
       string,
       {
@@ -386,8 +511,44 @@ export class ManifestCache {
       {
         hash: number;
         sourceString?: string;
+        displayProperties?: { name?: string };
+        itemHash?: number;
+        scope?: number;
+        redacted?: boolean;
       }
     >;
+
+    // Collections: named collectibles + the category tree (presentation nodes also hold
+    // triumphs/lore; only nodes that contain categories or collectibles are kept)
+    const presentationNodesData = (await presentationNodesResponse.json()) as Record<
+      string,
+      {
+        displayProperties?: { name?: string };
+        redacted?: boolean;
+        children?: {
+          presentationNodes?: Array<{ presentationNodeHash: number }>;
+          collectibles?: Array<{ collectibleHash: number }>;
+        };
+      }
+    >;
+    const collections: CollectionsCache = { collectibles: {}, nodes: {} };
+    for (const [hash, c] of Object.entries(collectiblesData)) {
+      if (c.displayProperties?.name && !c.redacted) {
+        collections.collectibles[hash] = [
+          c.displayProperties.name,
+          c.sourceString || '',
+          c.itemHash || 0,
+          c.scope ?? 0,
+        ];
+      }
+    }
+    for (const [hash, n] of Object.entries(presentationNodesData)) {
+      const nodes = (n.children?.presentationNodes || []).map((c) => c.presentationNodeHash);
+      const items = (n.children?.collectibles || []).map((c) => c.collectibleHash);
+      if (!n.redacted && (nodes.length > 0 || items.length > 0)) {
+        collections.nodes[hash] = [n.displayProperties?.name || '', nodes, items];
+      }
+    }
 
     // Build seasons lookup with number
     const seasonsLookup: Record<number, { name: string; number?: number }> = {};
@@ -415,7 +576,7 @@ export class ManifestCache {
         processedItems[hash] = {
           hash: item.hash,
           name: item.displayProperties.name,
-          description: item.displayProperties.description || '',
+          description: item.displayProperties.description || perkDescription(item.perks),
           icon: item.displayProperties.icon,
           itemType: item.itemType,
           itemSubType: item.itemSubType,
@@ -430,13 +591,27 @@ export class ManifestCache {
           isAdept: item.isAdept || undefined,
           plugCategoryIdentifier: item.plug?.plugCategoryIdentifier,
           previewVendorHash: item.preview?.previewVendorHash || undefined,
-          // Socket layout is only needed for gear (armor = 2, weapon = 3)
+          // Socket layout is only needed for gear (armor = 2, weapon = 3) and subclasses (16)
           socketCategories:
-            (item.itemType === 2 || item.itemType === 3) && item.sockets?.socketCategories
+            hasSocketLayout(item.itemType) && item.sockets?.socketCategories
               ? item.sockets.socketCategories.map(
                   (c) => [c.socketCategoryHash, c.socketIndexes] as [number, number[]]
                 )
               : undefined,
+          socketPlugSets:
+            hasSocketLayout(item.itemType) && item.sockets?.socketEntries?.length
+              ? item.sockets.socketEntries.map(
+                  (e) => e.reusablePlugSetHash || e.randomizedPlugSetHash || 0
+                )
+              : undefined,
+          questLine: item.setData?.questLineName
+            ? [
+                item.setData.questLineName,
+                (item.setData.itemList || []).findIndex((s) => s.itemHash === item.hash) + 1,
+                (item.setData.itemList || []).length,
+                item.setData.questLineDescription || '',
+              ]
+            : undefined,
         };
       }
     }
@@ -447,6 +622,7 @@ export class ManifestCache {
     await writeFile(join(CACHE_DIR, 'seasons.json'), JSON.stringify(seasonsLookup));
     await writeFile(join(CACHE_DIR, 'collectibles.json'), JSON.stringify(collectiblesLookup));
     await writeFile(DEFINITIONS_CACHE_FILE, JSON.stringify(definitionNames));
+    await writeFile(COLLECTIONS_CACHE_FILE, JSON.stringify(collections));
     await writeFile(
       MANIFEST_VERSION_FILE,
       JSON.stringify({
@@ -508,6 +684,7 @@ export class ManifestCache {
         fill(this.socketCategoryNames, defs.socketCategories);
         fill(this.statNames, defs.stats);
         fill(this.bucketNames, defs.buckets);
+        fill(this.loadoutNames, defs.loadoutNames);
         this.objectives.clear();
         for (const [hash, [description, inProgress, completed]] of Object.entries(
           defs.objectives || {}
@@ -521,6 +698,31 @@ export class ManifestCache {
         this.vendors.clear();
         for (const [hash, [name, subtitle, categories]] of Object.entries(defs.vendors || {})) {
           this.vendors.set(Number(hash), { name, subtitle, categories });
+        }
+        this.artifacts.clear();
+        for (const [hash, artifact] of Object.entries(defs.artifacts || {})) {
+          this.artifacts.set(Number(hash), artifact);
+        }
+      }
+
+      this.collectibleDefs.clear();
+      this.presentationNodes.clear();
+      if (existsSync(COLLECTIONS_CACHE_FILE)) {
+        const col = JSON.parse(
+          await readFile(COLLECTIONS_CACHE_FILE, 'utf-8')
+        ) as Partial<CollectionsCache>;
+        for (const [hash, [name, source, itemHash, scope]] of Object.entries(
+          col.collectibles || {}
+        )) {
+          this.collectibleDefs.set(Number(hash), {
+            name,
+            source,
+            itemHash: itemHash || undefined,
+            scope,
+          });
+        }
+        for (const [hash, [name, nodes, collectibles]] of Object.entries(col.nodes || {})) {
+          this.presentationNodes.set(Number(hash), { name, nodes, collectibles });
         }
       }
 
@@ -822,6 +1024,22 @@ export class ManifestCache {
 
   getVendor(hash: number): CachedVendor | undefined {
     return this.vendors.get(hash);
+  }
+
+  getArtifact(hash: number): CachedArtifact | undefined {
+    return this.artifacts.get(hash);
+  }
+
+  getLoadoutName(hash: number): string | undefined {
+    return this.loadoutNames.get(hash);
+  }
+
+  getCollectible(hash: number): CachedCollectible | undefined {
+    return this.collectibleDefs.get(hash);
+  }
+
+  getPresentationNode(hash: number): CachedPresentationNode | undefined {
+    return this.presentationNodes.get(hash);
   }
 
   get isInitialized(): boolean {
