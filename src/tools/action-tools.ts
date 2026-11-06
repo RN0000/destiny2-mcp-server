@@ -23,6 +23,9 @@ import {
   choosePlug,
   describePlace,
   equipStatusText,
+  exoticConflictMessage,
+  orderForEquip,
+  slotFullMessage,
   formatLoadouts,
   formatSocketViews,
   itemPlace,
@@ -92,6 +95,8 @@ export function registerActionTools(
 ): void {
   const itemName = (hash: number | undefined) =>
     (hash && manifest.getItem(hash)?.name) || `item ${hash}`;
+  const slotName = (bucketHash: number | undefined) =>
+    (bucketHash && manifest.getBucketName?.(bucketHash)) || 'That slot';
 
   /** Characters (sorted most recent first) plus any extra profile components */
   async function loadProfile(m: DestinyMembership, extra: DestinyComponentType[] = []) {
@@ -293,7 +298,9 @@ export function registerActionTools(
     async ({ itemInstanceId, to, membershipType }) => {
       try {
         const { membership } = await resolveMembership(membershipType);
-        const { label, pick } = await loadProfile(membership);
+        const { res, label, pick } = await loadProfile(membership, [
+          DestinyComponentType.CharacterInventories,
+        ]);
         const target = to.toLowerCase() === 'vault' ? 'vault' : pick(to);
         const detail = await getItem(membership, itemInstanceId);
         const place = itemPlace(detail);
@@ -303,6 +310,17 @@ export function registerActionTools(
         const where = target === 'vault' ? 'the vault' : `your ${label(target)}`;
         if (steps.length === 0) {
           return text(`${name} is already in ${where}.`);
+        }
+        if (target !== 'vault') {
+          const full = slotFullMessage(
+            manifest.getItem(item.itemHash)?.bucketTypeHash,
+            res.characterInventories?.data?.[target]?.items || [],
+            slotName(manifest.getItem(item.itemHash)?.bucketTypeHash),
+            label(target)
+          );
+          if (full) {
+            throw new ActionError(`Can't move ${name}: ${full}`);
+          }
         }
         for (const step of steps) {
           await client.transferItem({
@@ -338,10 +356,20 @@ export function registerActionTools(
     async ({ itemInstanceIds, characterId, membershipType }) => {
       try {
         const { membership } = await resolveMembership(membershipType);
-        const { label, pick } = await loadProfile(membership);
+        const { res, label, pick } = await loadProfile(membership, [
+          DestinyComponentType.CharacterInventories,
+          DestinyComponentType.CharacterEquipment,
+        ]);
         const id = pick(characterId);
         const lines: string[] = [];
         const names = new Map<string, string>();
+
+        // 1. Look everything up and plan; nothing is sent to Bungie until all checks pass
+        const plans: Array<{
+          request: { instanceId: string; itemHash: number };
+          place: ReturnType<typeof itemPlace>;
+          steps: ReturnType<typeof planTransfer>;
+        }> = [];
         for (const instanceId of itemInstanceIds) {
           const detail = await getItem(membership, instanceId);
           const item = detail.item?.data;
@@ -350,27 +378,66 @@ export function registerActionTools(
           }
           names.set(instanceId, itemName(item.itemHash));
           const place = itemPlace(detail);
-          if (place.kind === 'equipped' && place.characterId === id) {
-            continue;
+          const steps =
+            place.kind === 'equipped' && place.characterId === id ? [] : planTransfer(place, id);
+          plans.push({ request: { instanceId, itemHash: item.itemHash }, place, steps });
+        }
+
+        const conflict = exoticConflictMessage(
+          (res.characterEquipment?.data?.[id]?.items || []).map((i) => ({
+            itemHash: i.itemHash,
+            bucketHash: i.bucketHash,
+          })),
+          plans.map((p) => p.request),
+          manifest,
+          slotName
+        );
+        if (conflict) {
+          throw new ActionError(conflict);
+        }
+
+        const inventory = res.characterInventories?.data?.[id]?.items || [];
+        const incoming = new Map<number, number>();
+        for (const p of plans.filter((x) => x.steps.length > 0)) {
+          const slot = manifest.getItem(p.request.itemHash)?.bucketTypeHash;
+          const full = slotFullMessage(
+            slot,
+            inventory,
+            slotName(slot),
+            label(id),
+            incoming.get(slot ?? 0) || 0
+          );
+          if (full) {
+            throw new ActionError(
+              `Can't bring ${names.get(p.request.instanceId)} over: ${full} Nothing was changed.`
+            );
           }
-          // Equipped on another character: Bungie refuses to move it; say so clearly
-          const steps = planTransfer(place, id);
-          for (const step of steps) {
+          incoming.set(slot ?? 0, (incoming.get(slot ?? 0) || 0) + 1);
+        }
+
+        // 2. Move what isn't on the character yet, then equip (non-exotics first)
+        for (const p of plans) {
+          for (const step of p.steps) {
             await client.transferItem({
-              itemReferenceHash: item.itemHash,
+              itemReferenceHash: p.request.itemHash,
               stackSize: 1,
               transferToVault: step.transferToVault,
-              itemId: instanceId,
+              itemId: p.request.instanceId,
               characterId: step.characterId,
               membershipType: membership.membershipType,
             });
           }
-          if (steps.length > 0) {
-            lines.push(`- Moved ${names.get(instanceId)} from ${describePlace(place, label)}`);
+          if (p.steps.length > 0) {
+            lines.push(
+              `- Moved ${names.get(p.request.instanceId)} from ${describePlace(p.place, label)}`
+            );
           }
         }
         const result = await client.equipItems({
-          itemIds: itemInstanceIds,
+          itemIds: orderForEquip(
+            plans.map((p) => p.request),
+            manifest
+          ).map((r) => r.instanceId),
           characterId: id,
           membershipType: membership.membershipType,
         });

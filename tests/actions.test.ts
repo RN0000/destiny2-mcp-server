@@ -8,6 +8,9 @@ import {
   buildSocketViews,
   choosePlug,
   equipStatusText,
+  exoticConflictMessage,
+  orderForEquip,
+  slotFullMessage,
   formatLoadouts,
   formatSocketViews,
   itemPlace,
@@ -345,5 +348,113 @@ describe('BungieApiClient actions', () => {
       'Items/PullFromPostmaster/',
       'Loadouts/EquipLoadout/',
     ]);
+  });
+});
+
+describe('pre-checks', () => {
+  const gear = (
+    hash: number,
+    name: string,
+    bucketTypeHash: number,
+    itemType: number,
+    tierType: number
+  ) => def(hash, name, { bucketTypeHash, itemType, tierType });
+  const KINETIC = 1498876634;
+  const HELMET = 3448274439;
+  const ARMS = 3551918588;
+  const gearDefs = [
+    gear(100, 'Lumina', KINETIC, 3, 6),
+    gear(101, "Speaker's Sight", HELMET, 2, 6),
+    gear(102, 'Sunbracers', ARMS, 2, 6),
+    gear(103, 'Legendary Gloves', ARMS, 2, 5),
+    gear(104, 'Legendary Hood', HELMET, 2, 5),
+  ];
+  const m: LoadoutLookup = { getItem: (h) => gearDefs.find((d) => d.hash === h) };
+  const slot = (b: number) => ({ [HELMET]: 'Helmet', [ARMS]: 'Gauntlets' })[b] || 'slot';
+
+  it('reports a full slot before a transfer (Bungie would say DestinyNoRoomInDestination)', () => {
+    const nine = Array.from({ length: 9 }, () => item(1, KINETIC));
+    expect(slotFullMessage(KINETIC, nine, 'Kinetic Weapons', 'Warlock')).toMatch(
+      /Kinetic Weapons on your Warlock is full \(9\/9 unequipped\)/
+    );
+    expect(slotFullMessage(KINETIC, nine.slice(1), 'Kinetic Weapons', 'Warlock')).toBeNull();
+    expect(slotFullMessage(KINETIC, nine.slice(1), 'Kinetic Weapons', 'Warlock', 1)).not.toBeNull();
+    expect(slotFullMessage(undefined, nine, 'x', 'y')).toBeNull();
+  });
+
+  it('catches a second exotic armor piece (Bungie error 1641) and suggests the fix', () => {
+    const equipped = [{ itemHash: 102, bucketHash: ARMS }];
+    expect(exoticConflictMessage(equipped, [{ instanceId: 'a', itemHash: 101 }], m, slot)).toBe(
+      "Speaker's Sight and Sunbracers are both exotic armor; only one can be equipped at a time. Also equip a non-exotic Gauntlets in the same equip_items call (it replaces Sunbracers), or pick a different exotic."
+    );
+  });
+
+  it('allows swapping exotics when the old one is replaced in the same call', () => {
+    const equipped = [{ itemHash: 102, bucketHash: ARMS }];
+    const requested = [
+      { instanceId: 'a', itemHash: 101 },
+      { instanceId: 'b', itemHash: 103 },
+    ];
+    expect(exoticConflictMessage(equipped, requested, m, slot)).toBeNull();
+    // Exotic weapon + exotic armor together is fine
+    expect(
+      exoticConflictMessage(equipped, [{ instanceId: 'c', itemHash: 100 }], m, slot)
+    ).toBeNull();
+  });
+
+  it('equips non-exotics first so the old exotic is gone before the new one goes on', () => {
+    const order = orderForEquip(
+      [
+        { instanceId: 'exotic', itemHash: 101 },
+        { instanceId: 'legendary', itemHash: 103 },
+      ],
+      m
+    ).map((r) => r.instanceId);
+    expect(order).toEqual(['legendary', 'exotic']);
+  });
+
+  it('explains per-item equip codes from the spec', () => {
+    expect(equipStatusText(1641)).toMatch(/one exotic weapon and one exotic armor/);
+    expect(equipStatusText(1671)).toMatch(/orbit, a social space, or offline/);
+  });
+});
+
+describe('BungieApiClient error bodies', () => {
+  const mockFetch = vi.fn();
+  beforeEach(() => {
+    vi.clearAllMocks();
+    global.fetch = mockFetch;
+  });
+
+  it('reads the real error from an HTTP 500 body and does not retry it', async () => {
+    mockFetch.mockResolvedValue({
+      ok: false,
+      status: 500,
+      statusText: 'Internal Server Error',
+      json: async () => ({
+        ErrorCode: 1642,
+        ErrorStatus: 'DestinyNoRoomInDestination',
+        Message: 'There are no item slots available to transfer this item.',
+      }),
+    });
+    const client = new BungieApiClient('test1234567890abcdef1234567890ab', {
+      tokenProvider: { getAccessToken: async () => 'TOKEN' },
+      maxRetries: 3,
+      rateLimitMs: 0,
+    });
+    const error = await client
+      .transferItem({
+        itemReferenceHash: 1,
+        stackSize: 1,
+        transferToVault: false,
+        itemId: '10',
+        characterId: 'A',
+        membershipType: 3,
+      })
+      .catch((e) => e);
+    expect(error.message).toContain('DestinyNoRoomInDestination');
+    expect(error.message).toContain('move one to the vault first');
+    expect(error.errorCode).toBe(1642);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 });

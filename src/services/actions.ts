@@ -4,7 +4,8 @@
  * fragments), resolving a plug name to a socket, and loadout summaries.
  */
 import type { DestinyItemComponent } from '../types/index.js';
-import type { ManifestLookup } from './inventory.js';
+import { BUCKETS, type ManifestLookup } from './inventory.js';
+import { destinyErrorHint } from '../api/error-codes.js';
 import { normalizeName } from './vendors.js';
 
 export const POSTMASTER_BUCKET = 215593132;
@@ -382,12 +383,119 @@ export function formatLoadouts(characterLabel: string, loadouts: LoadoutSummary[
 // Equip results
 // ---------------------------------------------------------------------------
 
-/** PlatformErrorCodes commonly returned per item by EquipItems */
-const EQUIP_STATUS: Record<number, string> = {
-  1: 'equipped',
-  1634: "can't do that here (character must be in orbit, a social space, or offline)",
-};
-
+/** Per-item result of EquipItems (a PlatformErrorCode; 1 = success) */
 export function equipStatusText(code: number): string {
-  return EQUIP_STATUS[code] || `failed (Bungie error code ${code})`;
+  if (code === 1) {
+    return 'equipped';
+  }
+  const hint = destinyErrorHint(code);
+  return hint
+    ? `failed: ${hint} (Bungie error code ${code})`
+    : `failed (Bungie error code ${code})`;
+}
+
+// ---------------------------------------------------------------------------
+// Pre-checks (catch Bungie's refusals before sending anything)
+// ---------------------------------------------------------------------------
+
+/** Unequipped items a character can hold per weapon/armor slot */
+export const GEAR_SLOT_CAPACITY = 9;
+const GEAR_SLOTS = new Set<number>(Object.values(BUCKETS));
+const TIER_EXOTIC = 6;
+const ITEM_TYPE_ARMOR = 2;
+const ITEM_TYPE_WEAPON = 3;
+
+/**
+ * Error text if moving an item of `bucketHash` onto a character would overflow that slot
+ * (Bungie answers DestinyNoRoomInDestination). `incoming` counts items already moved there
+ * earlier in the same request.
+ */
+export function slotFullMessage(
+  bucketHash: number | undefined,
+  inventory: DestinyItemComponent[],
+  slotName: string,
+  characterLabel: string,
+  incoming = 0
+): string | null {
+  if (!bucketHash || !GEAR_SLOTS.has(bucketHash)) {
+    return null;
+  }
+  const held = inventory.filter((i) => i.bucketHash === bucketHash).length + incoming;
+  return held >= GEAR_SLOT_CAPACITY
+    ? `${slotName} on your ${characterLabel} is full (${held}/${GEAR_SLOT_CAPACITY} unequipped). Move one of those items to the vault first (transfer_item).`
+    : null;
+}
+
+export interface EquipRequest {
+  instanceId: string;
+  itemHash: number;
+}
+
+function slotOf(itemHash: number, manifest: ManifestLookup): number | undefined {
+  return manifest.getItem(itemHash)?.bucketTypeHash;
+}
+
+function exoticKind(itemHash: number, manifest: ManifestLookup): 'weapon' | 'armor' | null {
+  const def = manifest.getItem(itemHash);
+  if (def?.tierType !== TIER_EXOTIC) {
+    return null;
+  }
+  return def.itemType === ITEM_TYPE_WEAPON
+    ? 'weapon'
+    : def.itemType === ITEM_TYPE_ARMOR
+      ? 'armor'
+      : null;
+}
+
+/**
+ * Error text if equipping `requested` would leave two exotic weapons or two exotic armor
+ * pieces equipped (Bungie answers DestinyItemUniqueEquipRestricted, 1641).
+ */
+export function exoticConflictMessage(
+  equipped: Array<{ itemHash: number; bucketHash: number }>,
+  requested: EquipRequest[],
+  manifest: ManifestLookup,
+  slotName: (bucketHash: number) => string
+): string | null {
+  const finalBySlot = new Map<number, { itemHash: number; requested: boolean }>();
+  for (const e of equipped) {
+    finalBySlot.set(e.bucketHash, { itemHash: e.itemHash, requested: false });
+  }
+  for (const r of requested) {
+    const slot = slotOf(r.itemHash, manifest);
+    if (slot) {
+      finalBySlot.set(slot, { itemHash: r.itemHash, requested: true });
+    }
+  }
+  for (const kind of ['weapon', 'armor'] as const) {
+    // Requested items first, so the message names what you asked for before what's equipped
+    const exotics = [...finalBySlot.entries()]
+      .filter(([, v]) => exoticKind(v.itemHash, manifest) === kind)
+      .sort((a, b) => Number(b[1].requested) - Number(a[1].requested));
+    if (exotics.length > 1) {
+      const name = (h: number) => manifest.getItem(h)?.name || `item ${h}`;
+      const kept = exotics.filter(([, v]) => !v.requested);
+      const fix =
+        kept.length > 0
+          ? `Also equip a non-exotic ${kept.map(([slot]) => slotName(slot)).join(' / ')} in the same equip_items call (it replaces ${kept.map(([, v]) => name(v.itemHash)).join(', ')}), or pick a different exotic.`
+          : 'Pick only one of them.';
+      return `${exotics.map(([, v]) => name(v.itemHash)).join(' and ')} are both exotic ${kind === 'weapon' ? 'weapons' : 'armor'}; only one can be equipped at a time. ${fix}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Bungie applies EquipItems in order, so equip non-exotics first: a legendary replacing the
+ * current exotic must land before the new exotic goes on.
+ */
+export function orderForEquip<T extends EquipRequest>(
+  requested: T[],
+  manifest: ManifestLookup
+): T[] {
+  return [...requested].sort(
+    (a, b) =>
+      Number(exoticKind(a.itemHash, manifest) !== null) -
+      Number(exoticKind(b.itemHash, manifest) !== null)
+  );
 }

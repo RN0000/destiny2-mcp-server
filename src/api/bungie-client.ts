@@ -13,6 +13,7 @@ import type { ItemComponentSets } from '../services/inventory.js';
 import { DestinyComponentType, DestinyActivityModeType } from '../types/index.js';
 import type { UserMembershipData } from '../auth/membership.js';
 import { redactSecrets } from '../services/logger.js';
+import { destinyErrorHint } from './error-codes.js';
 
 const BUNGIE_API_BASE = 'https://www.bungie.net/Platform';
 const BUNGIE_STATS_BASE = 'https://stats.bungie.net/Platform';
@@ -170,7 +171,18 @@ export class BungieApiClient {
 
           clearTimeout(timeoutId);
 
-          if (!response.ok) {
+          // Bungie reports most failures (item not found, slot full, exotic conflict...) as
+          // HTTP 500 with the real ErrorCode in a JSON body. Read it before deciding to retry,
+          // otherwise a permanent error is retried and then reported as "500".
+          let data: BungieResponse<T> | undefined;
+          try {
+            data = (await response.json()) as BungieResponse<T>;
+          } catch {
+            data = undefined;
+          }
+          const hasPlatformError = typeof data?.ErrorCode === 'number';
+
+          if (!response.ok && !hasPlatformError) {
             if (this.isRetryableError(response.status) && attempt < this.options.maxRetries) {
               const delay = this.getBackoffDelay(attempt);
               await new Promise((r) => setTimeout(r, delay));
@@ -186,13 +198,19 @@ export class BungieApiClient {
             );
           }
 
-          const data = (await response.json()) as BungieResponse<T>;
+          if (!data) {
+            throw new BungieApiError('Bungie API returned an invalid (non-JSON) response', {
+              statusCode: response.status,
+              retryable: true,
+            });
+          }
           if (data.ErrorCode !== 1) {
             // Some Bungie error codes are retryable
             const retryable =
               data.ErrorCode === 5 || // SystemDisabled
-              data.ErrorCode === 35 || // ThrottleLimit
-              data.ErrorCode === 36; // PerEndpointRequestThrottleExceeded
+              data.ErrorCode === 35 || // ThrottleLimitExceededMinutes
+              data.ErrorCode === 36 || // ThrottleLimitExceededMomentarily
+              data.ErrorCode === 1672; // DestinyThrottledByGameServer
 
             if (retryable && attempt < this.options.maxRetries) {
               const delay = this.getBackoffDelay(attempt);
@@ -203,9 +221,11 @@ export class BungieApiClient {
               auth && AUTH_ERROR_CODES.has(data.ErrorCode)
                 ? ' - run `npm run auth` to log in with Bungie again'
                 : '';
+            const hint = destinyErrorHint(data.ErrorCode);
             throw new BungieApiError(
-              `Bungie API error: ${data.ErrorStatus} - ${data.Message}${authHint}`,
+              `Bungie API error: ${data.ErrorStatus} - ${data.Message}${hint ? ` (${hint})` : ''}${authHint}`,
               {
+                statusCode: response.status,
                 errorCode: data.ErrorCode,
                 errorStatus: data.ErrorStatus,
                 retryable,
